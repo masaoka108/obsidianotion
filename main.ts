@@ -39,6 +39,13 @@ interface NotionBlock {
 	children?: NotionBlock[];
 }
 
+interface PageContext {
+	parentName?: string;
+	parentType?: 'page' | 'database';
+	hierarchy?: string;
+	breadcrumb?: string;
+}
+
 export default class ObsidiantionPlugin extends Plugin {
 	settings: NotionSyncSettings;
 	syncIntervalId: number | null = null;
@@ -111,7 +118,7 @@ export default class ObsidiantionPlugin extends Plugin {
 		}
 	}
 
-	async makeNotionRequest(endpoint: string, method: string = 'GET', body?: any): Promise<any> {
+	async makeNotionRequest(endpoint: string, method: string = 'GET', body?: any, retryCount: number = 0): Promise<any> {
 		const url = `https://api.notion.com/v1/${endpoint}`;
 
 		try {
@@ -123,14 +130,47 @@ export default class ObsidiantionPlugin extends Plugin {
 					'Content-Type': 'application/json',
 					'Notion-Version': '2022-06-28'
 				},
-				body: body ? JSON.stringify(body) : undefined
+				body: body ? JSON.stringify(body) : undefined,
+				throw: false
 			});
+
+			// Rate limit handling with retry
+			if (response.status === 429) {
+				if (retryCount >= 5) {
+					throw new Error(`Notion API rate limit: max retries exceeded for ${endpoint}`);
+				}
+				const retryAfter = parseInt(response.headers?.['retry-after'] || '1', 10);
+				const waitMs = Math.max(retryAfter * 1000, 1000) + retryCount * 500;
+				console.warn(`Rate limited on ${endpoint}, waiting ${waitMs}ms (retry ${retryCount + 1}/5)`);
+				await this.sleep(waitMs);
+				return this.makeNotionRequest(endpoint, method, body, retryCount + 1);
+			}
+
+			if (response.status >= 400) {
+				console.error(`Notion API ${method} ${endpoint} → ${response.status}`, response.json);
+				throw new Error(`Notion API error ${response.status}: ${JSON.stringify(response.json)}`);
+			}
 
 			return response.json;
 		} catch (error) {
+			if (error.message?.startsWith('Notion API')) throw error;
 			console.error('Notion API request failed:', error);
 			throw new Error(`Notion API request failed: ${error.message}`);
 		}
+	}
+
+	sleep(ms: number): Promise<void> {
+		return new Promise(resolve => setTimeout(resolve, ms));
+	}
+
+	syncStartTime: number = 0;
+
+	elapsed(): string {
+		const ms = Date.now() - this.syncStartTime;
+		const sec = Math.floor(ms / 1000);
+		const min = Math.floor(sec / 60);
+		const s = sec % 60;
+		return min > 0 ? `${min}m${s}s` : `${s}s`;
 	}
 
 	async syncAllPages() {
@@ -140,7 +180,7 @@ export default class ObsidiantionPlugin extends Plugin {
 		}
 
 		try {
-			// Debug: Log current settings
+			this.syncStartTime = Date.now();
 			console.log('Current plugin settings:', {
 				rootFolderPath: this.settings.rootFolderPath,
 				imageFolderPath: this.settings.imageFolderPath,
@@ -149,8 +189,20 @@ export default class ObsidiantionPlugin extends Plugin {
 
 			new Notice('Starting Notion sync...');
 
-			// Get all pages from Notion workspace
+			// Get all pages from Notion workspace via search API
 			const pages = await this.getAllNotionPages();
+
+			// Build parent→children map from search results (no additional API calls)
+			const childrenMap = new Map<string, NotionPage[]>();
+			for (const page of pages) {
+				if (page.parent) {
+					if (!childrenMap.has(page.parent)) {
+						childrenMap.set(page.parent, []);
+					}
+					childrenMap.get(page.parent)!.push(page);
+				}
+			}
+			console.log(`[${this.elapsed()}] Built children map: ${childrenMap.size} parents with children`);
 
 			// Check for deleted pages and remove them (if enabled)
 			if (this.settings.autoDeleteMissingPages) {
@@ -160,13 +212,20 @@ export default class ObsidiantionPlugin extends Plugin {
 			// Handle page moves before processing hierarchy
 			await this.handlePageMoves(pages);
 
-			// Process root pages and their hierarchies
-			await this.processNotionHierarchy(pages);
+			// Phase 1.5: Create folder structure upfront
+			new Notice('Creating folder structure...');
+			const folderCount = await this.createFolderStructure(pages, childrenMap);
+			new Notice(`Created ${folderCount} folders. Starting content sync...`);
+			console.log(`[${this.elapsed()}] Phase 1.5: Created ${folderCount} folders`);
+
+			// Phase 2: Process root pages and their hierarchies
+			await this.processNotionHierarchy(pages, childrenMap);
 
 			this.settings.lastSyncTime = Date.now();
 			await this.saveSettings();
 
-			new Notice(`Sync completed! Processed ${pages.length} pages.`);
+			const syncedCount = Object.keys(this.settings.syncedPages).length;
+			new Notice(`Sync completed! ${syncedCount} pages synced.`);
 		} catch (error) {
 			console.error('Sync failed:', error);
 			new Notice(`Sync failed: ${error.message}`);
@@ -192,6 +251,8 @@ export default class ObsidiantionPlugin extends Plugin {
 
 			const response = await this.makeNotionRequest('search', 'POST', searchBody);
 
+			console.log(`[${this.elapsed()}] Search API returned ${response.results.length} pages`);
+
 			for (const page of response.results) {
 				if ('properties' in page && 'last_edited_time' in page) {
 					const title = this.extractPageTitle(page);
@@ -199,9 +260,11 @@ export default class ObsidiantionPlugin extends Plugin {
 						(page.parent.type === 'page_id' ? page.parent.page_id :
 							page.parent.type === 'database_id' ? page.parent.database_id : undefined) : undefined;
 
+					// console.log(`Found page: "${title}" (${page.id}), parent: ${parent || 'none'}, parent_type: ${page.parent?.type}`);
+
 					// Skip filtered pages
 					if (this.isPageFiltered(page.id)) {
-						console.log(`Skipping filtered page: ${title} (${page.id})`);
+						console.log(`[${this.elapsed()}] Skipping filtered page: ${title} (${page.id})`);
 						continue;
 					}
 
@@ -235,15 +298,18 @@ export default class ObsidiantionPlugin extends Plugin {
 
 			const response = await this.makeNotionRequest('search', 'POST', searchBody);
 
+			console.log(`[${this.elapsed()}] Search API returned ${response.results.length} databases`);
+
 			for (const db of response.results) {
 				if ('title' in db && 'last_edited_time' in db) {
 					const title = (db.title as any[]).map((t: any) => t.plain_text).join('');
+					// console.log(`Found database: "${title}" (${db.id}), parent_type: ${db.parent?.type}`);
 					const parent = 'parent' in db && db.parent && db.parent.type === 'page_id' ?
 						db.parent.page_id : undefined;
 
 					// Skip filtered databases
 					if (this.isPageFiltered(db.id)) {
-						console.log(`Skipping filtered database: ${title} (${db.id})`);
+						console.log(`[${this.elapsed()}] Skipping filtered database: ${title} (${db.id})`);
 						continue;
 					}
 
@@ -288,7 +354,7 @@ export default class ObsidiantionPlugin extends Plugin {
 				const file = this.app.vault.getAbstractFileByPath(filePath);
 				if (file) {
 					await this.app.vault.delete(file);
-					console.log(`Deleted file: ${filePath}`);
+					console.log(`[${this.elapsed()}] Deleted file: ${filePath}`);
 				}
 			} catch (error) {
 				console.error(`Failed to delete file ${filePath}:`, error);
@@ -333,7 +399,7 @@ export default class ObsidiantionPlugin extends Plugin {
 
 					if (wasSyncedFolder) {
 						await this.app.vault.delete(folder);
-						console.log(`Deleted empty folder: ${folder.path}`);
+						console.log(`[${this.elapsed()}] Deleted empty folder: ${folder.path}`);
 					}
 				}
 			} catch (error) {
@@ -379,7 +445,7 @@ export default class ObsidiantionPlugin extends Plugin {
 					const imageFile = this.app.vault.getAbstractFileByPath(imageRecord.path);
 					if (imageFile) {
 						await this.app.vault.delete(imageFile);
-						console.log(`Deleted orphaned image: ${imageRecord.path}`);
+						console.log(`[${this.elapsed()}] Deleted orphaned image: ${imageRecord.path}`);
 					}
 				} catch (error) {
 					console.error(`Failed to delete orphaned image ${imageRecord.path}:`, error);
@@ -391,7 +457,7 @@ export default class ObsidiantionPlugin extends Plugin {
 		}
 
 		if (orphanedImages.length > 0) {
-			console.log(`Cleaned up ${orphanedImages.length} orphaned images`);
+			console.log(`[${this.elapsed()}] Cleaned up ${orphanedImages.length} orphaned images`);
 			await this.saveSettings();
 		}
 	}
@@ -439,7 +505,7 @@ export default class ObsidiantionPlugin extends Plugin {
 
 					// Move the file
 					await this.app.vault.rename(oldFile, move.newPath);
-					console.log(`Moved file from ${move.oldPath} to ${move.newPath}`);
+					console.log(`[${this.elapsed()}] Moved file from ${move.oldPath} to ${move.newPath}`);
 
 					// Update sync record
 					this.settings.syncedPages[move.pageId].path = move.newPath;
@@ -460,43 +526,42 @@ export default class ObsidiantionPlugin extends Plugin {
 	}
 
 	async calculatePagePath(page: NotionPage, allPages: NotionPage[]): Promise<string> {
-		// If this is a root page (no parent), it should be a folder, not a file
 		if (!page.parent) {
 			return '';
 		}
 
 		const pathParts: string[] = [];
 		let currentPageId: string | undefined = page.parent;
+		const visitedIds = new Set<string>();
 
 		// Traverse up the hierarchy to build the path
 		while (currentPageId) {
-			const parentPage = allPages.find(p => p.id === currentPageId);
-			if (!parentPage) {
-				break;
-			}
+			if (visitedIds.has(currentPageId)) break;
+			visitedIds.add(currentPageId);
 
-			if (parentPage.type === 'database') {
-				// Database becomes a folder
-				pathParts.unshift(this.sanitizeFileName(parentPage.title));
-				currentPageId = parentPage.parent;
-			} else if (parentPage.type === 'page') {
-				if (!parentPage.parent) {
-					// This is a root page, becomes the top-level folder
-					pathParts.unshift(this.sanitizeFileName(parentPage.title));
-					break;
-				} else {
-					// This is a sub-page, continue traversing
-					currentPageId = parentPage.parent;
-				}
-			} else {
-				break;
-			}
+			const parentPage = allPages.find(p => p.id === currentPageId);
+			if (!parentPage) break;
+
+			// Every ancestor (page or database) becomes a folder
+			pathParts.unshift(this.sanitizeFileName(parentPage.title));
+			currentPageId = parentPage.parent;
+
+			// Stop at root pages
+			if (!parentPage.parent) break;
 		}
 
-		// Add the current page as the file name
-		pathParts.push(this.sanitizeFileName(page.title) + '.md');
+		// Check if this page has children (determines if it's a folder+file or just a file)
+		const hasChildren = allPages.some(p => p.parent === page.id);
+		const pageName = this.sanitizeFileName(page.title);
 
-		// Use buildFullPath to respect root folder setting
+		if (hasChildren) {
+			// Page with children → folder/pageName/pageName.md
+			pathParts.push(pageName, pageName + '.md');
+		} else {
+			// Leaf page → folder/pageName.md
+			pathParts.push(pageName + '.md');
+		}
+
 		return this.buildFullPath(pathParts.join('/'));
 	}
 
@@ -508,45 +573,390 @@ export default class ObsidiantionPlugin extends Plugin {
 		return 'Untitled';
 	}
 
-	async processNotionHierarchy(pages: NotionPage[]) {
-		// Find root pages (pages without parent or with workspace parent)
-		const rootPages = pages.filter(page => !page.parent || page.parent === 'workspace');
+	async createFolderStructure(pages: NotionPage[], childrenMap: Map<string, NotionPage[]>): Promise<number> {
+		const allPageIds = new Set(pages.map(p => p.id));
+		const rootPages = pages.filter(page =>
+			!page.parent ||
+			page.parent === 'workspace' ||
+			!allPageIds.has(page.parent)
+		);
+
+		let folderCount = 0;
+		const createdFolders = new Set<string>();
+
+		const createFoldersRecursively = async (pageId: string, currentPath: string, depth: number) => {
+			if (depth > 20) return; // Safety limit
+			const folderPath = this.buildFullPath(currentPath);
+			if (!createdFolders.has(folderPath)) {
+				createdFolders.add(folderPath);
+				await this.ensureFolder(folderPath);
+				folderCount++;
+			}
+
+			const children = childrenMap.get(pageId) || [];
+			for (const child of children) {
+				const childName = this.sanitizeFileName(child.title);
+				if (child.type === 'database') {
+					// DB → subfolder
+					const dbPath = `${currentPath}/${childName}`;
+					if (!createdFolders.has(this.buildFullPath(dbPath))) {
+						createdFolders.add(this.buildFullPath(dbPath));
+						await this.ensureFolder(this.buildFullPath(dbPath));
+						folderCount++;
+					}
+					// DB entries that have children → subfolders
+					const entries = childrenMap.get(child.id) || [];
+					for (const entry of entries) {
+						const entryChildren = childrenMap.get(entry.id) || [];
+						if (entryChildren.length > 0) {
+							await createFoldersRecursively(entry.id, `${dbPath}/${this.sanitizeFileName(entry.title)}`, depth + 1);
+						}
+					}
+				} else {
+					// Page with children → folder
+					const pageChildren = childrenMap.get(child.id) || [];
+					if (pageChildren.length > 0) {
+						await createFoldersRecursively(child.id, `${currentPath}/${childName}`, depth + 1);
+					}
+				}
+			}
+		};
 
 		for (const rootPage of rootPages) {
-			await this.processRootPage(rootPage, pages);
-		}
-	}
-
-	async processRootPage(rootPage: NotionPage, allPages: NotionPage[]) {
-		// Create folder for root page
-		const folderName = this.sanitizeFileName(rootPage.title);
-		const fullFolderPath = this.buildFullPath(folderName);
-		await this.ensureFolder(fullFolderPath);
-
-		// Find children of this root page
-		const children = allPages.filter(page => page.parent === rootPage.id);
-
-		for (const child of children) {
-			if (child.type === 'database') {
-				// Database becomes a subfolder
-				const dbFolderPath = this.buildFullPath(`${folderName}/${this.sanitizeFileName(child.title)}`);
-				await this.ensureFolder(dbFolderPath);
-
-				// Get database entries
-				const dbEntries = allPages.filter(page => page.parent === child.id);
-				for (const entry of dbEntries) {
-					const filePath = this.buildFullPath(`${folderName}/${this.sanitizeFileName(child.title)}/${this.sanitizeFileName(entry.title)}.md`);
-					await this.syncPageToFile(entry, filePath);
-				}
-			} else {
-				// Regular page becomes a markdown file
-				const filePath = this.buildFullPath(`${folderName}/${this.sanitizeFileName(child.title)}.md`);
-				await this.syncPageToFile(child, filePath);
+			const folderName = this.sanitizeFileName(rootPage.title);
+			const children = childrenMap.get(rootPage.id) || [];
+			if (children.length > 0 || rootPage.type === 'database') {
+				await createFoldersRecursively(rootPage.id, folderName, 0);
 			}
 		}
+
+		return folderCount;
 	}
 
-	async syncPageToFile(page: NotionPage, filePath: string) {
+	async processNotionHierarchy(pages: NotionPage[], childrenMap: Map<string, NotionPage[]>) {
+		const allPageIds = new Set(pages.map(p => p.id));
+		const rootPages = pages.filter(page =>
+			!page.parent ||
+			page.parent === 'workspace' ||
+			!allPageIds.has(page.parent)
+		);
+		const visited = new Set<string>();
+
+		console.log(`[${this.elapsed()}] Total pages/databases from search: ${pages.length}`);
+		console.log(`[${this.elapsed()}] Root pages found: ${rootPages.length}`);
+		for (const rp of rootPages) {
+			console.log(`[${this.elapsed()}]   Root: "${rp.title}" (${rp.id}), type: ${rp.type}, parent: ${rp.parent || 'none'}`);
+		}
+
+		let processedRoots = 0;
+		for (const rootPage of rootPages) {
+			const folderName = this.sanitizeFileName(rootPage.title);
+
+			// Sync root page itself as a Markdown file
+			if (rootPage.type === 'page') {
+				const rootFilePath = this.buildFullPath(`${folderName}.md`);
+				const context: PageContext = {
+					parentName: undefined,
+					parentType: 'page',
+					hierarchy: rootPage.title,
+					breadcrumb: rootPage.title
+				};
+				await this.syncPageToFile(rootPage, rootFilePath, context);
+			}
+
+			await this.processPageRecursively(
+				rootPage, folderName, [rootPage.title], visited, childrenMap, -1
+			);
+			processedRoots++;
+
+			// Save progress periodically and notify
+			if (processedRoots % 5 === 0) {
+				await this.saveSettings();
+				const syncedCount = Object.keys(this.settings.syncedPages).length;
+				console.log(`[${this.elapsed()}] Progress: ${processedRoots}/${rootPages.length} roots, ${syncedCount} pages synced`);
+				new Notice(`Syncing... ${syncedCount} pages done (${processedRoots}/${rootPages.length} roots)`);
+			}
+		}
+		// Final save
+		await this.saveSettings();
+	}
+
+	async discoverChildren(pageId: string): Promise<Array<{ id: string; type: 'child_page' | 'child_database'; title: string }>> {
+		const children: Array<{ id: string; type: 'child_page' | 'child_database'; title: string }> = [];
+		let cursor: string | undefined;
+
+		do {
+			const params = new URLSearchParams({ page_size: '100' });
+			if (cursor) params.append('start_cursor', cursor);
+
+			try {
+				const response = await this.makeNotionRequest(`blocks/${pageId}/children?${params.toString()}`);
+
+				for (const block of response.results) {
+					if (block.type === 'child_page') {
+						children.push({
+							id: block.id,
+							type: 'child_page',
+							title: block.child_page?.title || 'Untitled'
+						});
+					} else if (block.type === 'child_database') {
+						// Fetch actual database metadata for title
+						let dbTitle = block.child_database?.title || '';
+						if (!dbTitle || dbTitle === 'Untitled') {
+							try {
+								const dbMeta = await this.makeNotionRequest(`databases/${block.id}`);
+								dbTitle = (dbMeta.title as any[])?.map((t: any) => t.plain_text).join('') || 'Untitled';
+								console.log(`[${this.elapsed()}] Resolved DB title: "${dbTitle}" for ${block.id}`);
+							} catch (err) {
+								console.warn(`Could not fetch DB metadata for ${block.id}, skipping:`, err.message);
+								continue; // Skip databases we can't access
+							}
+						}
+						children.push({
+							id: block.id,
+							type: 'child_database',
+							title: dbTitle
+						});
+					}
+				}
+
+				cursor = response.next_cursor || undefined;
+			} catch (error) {
+				console.error(`Failed to discover children for ${pageId}:`, error);
+				break;
+			}
+		} while (cursor);
+
+		return children;
+	}
+
+	async fetchDatabaseEntries(databaseId: string): Promise<Array<{ id: string; title: string; lastModified: string }>> {
+		const entries: Array<{ id: string; title: string; lastModified: string }> = [];
+		let cursor: string | undefined;
+
+		do {
+			const body: any = { page_size: 100 };
+			if (cursor) body.start_cursor = cursor;
+
+			try {
+				const response = await this.makeNotionRequest(`databases/${databaseId}/query`, 'POST', body);
+
+				for (const page of response.results) {
+					const title = this.extractPageTitle(page);
+					entries.push({
+						id: page.id,
+						title: title,
+						lastModified: page.last_edited_time
+					});
+				}
+
+				cursor = response.next_cursor || undefined;
+			} catch (error) {
+				console.error(`Failed to query database ${databaseId}:`, error);
+				break;
+			}
+		} while (cursor);
+
+		return entries;
+	}
+
+	async processPageRecursively(
+		page: NotionPage,
+		currentPath: string,
+		breadcrumbParts: string[],
+		visited: Set<string>,
+		childrenMap: Map<string, NotionPage[]>,
+		remainingDepth: number = -1  // -1 = unlimited, >0 = limited
+	) {
+		if (visited.has(page.id)) return;
+		if (remainingDepth === 0) return;
+		visited.add(page.id);
+
+		// Get children from pre-built map (no API call!)
+		const mapChildren = childrenMap.get(page.id) || [];
+
+		// For pages with no children in map and depth is unlimited,
+		// fall back to Blocks API to discover inline DBs not in search results
+		let discoveredChildren: Array<{ id: string; type: 'child_page' | 'child_database'; title: string }> = [];
+		if (mapChildren.length === 0 && remainingDepth === -1) {
+			discoveredChildren = await this.discoverChildren(page.id);
+		}
+
+		const hasChildren = mapChildren.length > 0 || discoveredChildren.length > 0;
+		if (!hasChildren) return;  // Leaf page, no folder needed
+
+		const folderPath = this.buildFullPath(currentPath);
+		await this.ensureFolder(folderPath);
+
+		console.log(`[${this.elapsed()}] Page "${page.title}" → ${mapChildren.length} from map, ${discoveredChildren.length} from API (depth: ${remainingDepth})`);
+
+		// Process children from search API map (fast path, no extra API calls)
+		for (const child of mapChildren) {
+			if (visited.has(child.id)) continue;
+			if (this.isPageFiltered(child.id)) continue;
+
+			const childName = this.sanitizeFileName(child.title);
+			const childBreadcrumb = [...breadcrumbParts, child.title];
+
+			if (child.type === 'database') {
+				visited.add(child.id);
+				const dbPath = `${currentPath}/${childName}`;
+				await this.ensureFolder(this.buildFullPath(dbPath));
+
+				// Get DB entries from map (pages whose parent is this DB)
+				const dbEntries = childrenMap.get(child.id) || [];
+				console.log(`[${this.elapsed()}] Database "${child.title}" has ${dbEntries.length} entries (from map)`);
+
+				for (const entry of dbEntries) {
+					if (visited.has(entry.id)) continue;
+					if (this.isPageFiltered(entry.id)) continue;
+
+					const entryName = this.sanitizeFileName(entry.title);
+					const entryBreadcrumb = [...childBreadcrumb, entry.title];
+					const filePath = this.buildFullPath(`${dbPath}/${entryName}.md`);
+
+					const context: PageContext = {
+						parentName: child.title,
+						parentType: 'database',
+						hierarchy: childBreadcrumb.join(' > '),
+						breadcrumb: entryBreadcrumb.join(' > ')
+					};
+					await this.syncPageToFile(entry, filePath, context);
+
+					// Recurse into entry's children with depth limit of 3
+					await this.processPageRecursively(
+						entry, `${dbPath}/${entryName}`,
+						entryBreadcrumb, visited, childrenMap, 3
+					);
+				}
+			} else {
+				// Regular page
+				const childPath = `${currentPath}/${childName}`;
+				const context: PageContext = {
+					parentName: page.title,
+					parentType: 'page',
+					hierarchy: breadcrumbParts.join(' > '),
+					breadcrumb: childBreadcrumb.join(' > ')
+				};
+
+				const filePath = this.buildFullPath(`${childPath}.md`);
+				await this.syncPageToFile(child, filePath, context);
+
+				const nextDepth = remainingDepth === -1 ? -1 : remainingDepth - 1;
+				await this.processPageRecursively(
+					child, childPath,
+					childBreadcrumb, visited, childrenMap, nextDepth
+				);
+			}
+		}
+
+		// Process children discovered via Blocks API (fallback for inline DBs)
+		for (const child of discoveredChildren) {
+			if (visited.has(child.id)) continue;
+			if (this.isPageFiltered(child.id)) continue;
+
+			const childName = this.sanitizeFileName(child.title);
+			const childBreadcrumb = [...breadcrumbParts, child.title];
+
+			if (child.type === 'child_database') {
+				visited.add(child.id);
+				const dbPath = `${currentPath}/${childName}`;
+				await this.ensureFolder(this.buildFullPath(dbPath));
+
+				const dbEntries = await this.fetchDatabaseEntries(child.id);
+				console.log(`[${this.elapsed()}] Database "${child.title}" has ${dbEntries.length} entries (from API)`);
+
+				for (const entry of dbEntries) {
+					if (visited.has(entry.id)) continue;
+					if (this.isPageFiltered(entry.id)) continue;
+
+					const entryName = this.sanitizeFileName(entry.title);
+					const entryBreadcrumb = [...childBreadcrumb, entry.title];
+					const filePath = this.buildFullPath(`${dbPath}/${entryName}.md`);
+					const entryPage: NotionPage = {
+						id: entry.id,
+						title: entry.title,
+						lastModified: entry.lastModified,
+						parent: child.id,
+						type: 'page'
+					};
+					const context: PageContext = {
+						parentName: child.title,
+						parentType: 'database',
+						hierarchy: childBreadcrumb.join(' > '),
+						breadcrumb: entryBreadcrumb.join(' > ')
+					};
+					await this.syncPageToFile(entryPage, filePath, context);
+
+					await this.processPageRecursively(
+						entryPage, `${dbPath}/${entryName}`,
+						entryBreadcrumb, visited, childrenMap, 3
+					);
+				}
+			} else {
+				const childPath = `${currentPath}/${childName}`;
+				const childPage: NotionPage = {
+					id: child.id,
+					title: child.title,
+					lastModified: '',
+					parent: page.id,
+					type: 'page'
+				};
+
+				try {
+					const pageData = await this.makeNotionRequest(`pages/${child.id}`);
+					childPage.lastModified = pageData.last_edited_time || '';
+				} catch (error) {
+					console.error(`Failed to fetch page details for ${child.id}:`, error);
+				}
+
+				const context: PageContext = {
+					parentName: page.title,
+					parentType: 'page',
+					hierarchy: breadcrumbParts.join(' > '),
+					breadcrumb: childBreadcrumb.join(' > ')
+				};
+
+				const filePath = this.buildFullPath(`${childPath}.md`);
+				await this.syncPageToFile(childPage, filePath, context);
+
+				await this.processPageRecursively(
+					childPage, childPath,
+					childBreadcrumb, visited, childrenMap, -1
+				);
+			}
+		}
+
+		// Clean up empty folders
+		try {
+			const folder = this.app.vault.getAbstractFileByPath(folderPath);
+			if (folder instanceof TFolder && folder.children.length === 0) {
+				await this.app.vault.delete(folder);
+			}
+		} catch (error) {
+			// Ignore cleanup errors
+		}
+	}
+
+	syncCounter: number = 0;
+	pageTitleCache: Map<string, string> = new Map();
+
+	async resolvePageTitle(pageId: string): Promise<string> {
+		if (this.pageTitleCache.has(pageId)) {
+			return this.pageTitleCache.get(pageId)!;
+		}
+		try {
+			const page = await this.makeNotionRequest(`pages/${pageId}`);
+			const title = this.extractPageTitle(page);
+			this.pageTitleCache.set(pageId, title);
+			return title;
+		} catch (error) {
+			console.warn(`Could not resolve title for page ${pageId}`);
+			return pageId;
+		}
+	}
+
+	async syncPageToFile(page: NotionPage, filePath: string, context: PageContext = {}) {
 		// Check if file already exists and if it needs updating
 		const existingFile = this.app.vault.getAbstractFileByPath(filePath);
 		const syncRecord = this.settings.syncedPages[page.id];
@@ -558,14 +968,14 @@ export default class ObsidiantionPlugin extends Plugin {
 
 		try {
 			// Get page content from Notion
-			const content = await this.getPageContent(page);
+			const content = await this.getPageContent(page, context);
 
 			if (existingFile instanceof TFile) {
-				// Update existing file
 				await this.app.vault.modify(existingFile, content);
+				console.log(`[${this.elapsed()}] Updated MD: ${filePath}`);
 			} else {
-				// Create new file
 				await this.app.vault.create(filePath, content);
+				console.log(`[${this.elapsed()}] Created MD: ${filePath}`);
 			}
 
 			// Update sync record
@@ -575,32 +985,27 @@ export default class ObsidiantionPlugin extends Plugin {
 				notionId: page.id
 			};
 
-			await this.saveSettings();
+			// Batch save every 10 pages for performance + resume capability
+			this.syncCounter++;
+			if (this.syncCounter % 10 === 0) {
+				await this.saveSettings();
+				console.log(`[${this.elapsed()}] Saved progress: ${Object.keys(this.settings.syncedPages).length} pages synced`);
+			}
 		} catch (error) {
 			console.error(`Failed to sync page ${page.title}:`, error);
 		}
 	}
 
-	async getPageContent(page: NotionPage): Promise<string> {
-		try {
-			const blocks = await this.getPageBlocks(page.id);
-			const properties = await this.getPageProperties(page.id);
+	async getPageContent(page: NotionPage, context: PageContext = {}): Promise<string> {
+		const blocks = await this.getPageBlocks(page.id);
+		const properties = await this.getPageProperties(page.id);
 
-			let content = `# ${page.title}\n\n`;
+		const frontmatter = await this.convertPropertiesToFrontmatter(properties, page.id, context);
 
-			// Add tags from select properties
-			const tags = this.extractTagsFromProperties(properties);
-			if (tags.length > 0) {
-				content += tags.map(tag => `#${tag}`).join(' ') + '\n\n';
-			}
-
-			content += `> Synced from Notion on ${new Date().toISOString()}\n\n`;
-			content += this.convertBlocksToMarkdown(blocks);
-			return content;
-		} catch (error) {
-			console.error(`Failed to get content for page ${page.title}:`, error);
-			return `# ${page.title}\n\n> Failed to sync content from Notion\n`;
-		}
+		let content = frontmatter;
+		content += `# ${page.title}\n\n`;
+		content += this.convertBlocksToMarkdown(blocks);
+		return content;
 	}
 
 	async getPageBlocks(pageId: string): Promise<NotionBlock[]> {
@@ -677,6 +1082,178 @@ export default class ObsidiantionPlugin extends Plugin {
 			.replace(/[^\w\-]/g, '_') // Replace non-word characters (except hyphens) with underscores
 			.replace(/^_+|_+$/g, '') // Remove leading and trailing underscores
 			.replace(/_+/g, '_'); // Replace multiple underscores with single underscore
+	}
+
+	async convertPropertiesToFrontmatter(properties: any, pageId: string, context: PageContext): Promise<string> {
+		const entries: Array<{ key: string; value: string }> = [];
+		const usedKeys = new Set<string>();
+
+		// Add metadata
+		entries.push({ key: 'notion_id', value: this.formatYamlValue(pageId) });
+		if (context.parentName) {
+			entries.push({ key: 'parent_name', value: this.formatYamlValue(context.parentName) });
+		}
+		if (context.parentType) {
+			entries.push({ key: 'parent_type', value: this.formatYamlValue(context.parentType) });
+		}
+		if (context.hierarchy) {
+			entries.push({ key: 'hierarchy', value: this.formatYamlValue(context.hierarchy) });
+		}
+		if (context.breadcrumb) {
+			entries.push({ key: 'breadcrumb', value: this.formatYamlValue(context.breadcrumb) });
+		}
+		entries.push({ key: 'synced_at', value: this.formatYamlValue(new Date().toISOString()) });
+
+		for (const key of ['notion_id', 'parent_name', 'parent_type', 'hierarchy', 'breadcrumb', 'synced_at']) {
+			usedKeys.add(key);
+		}
+
+		// Collect tags from select/multi_select
+		const tags = this.extractTagsFromProperties(properties);
+
+		// Process all properties
+		for (const [propertyName, property] of Object.entries(properties)) {
+			const prop = property as any;
+
+			// Skip title property (redundant with H1)
+			if (prop.type === 'title') continue;
+
+			let value = this.extractPropertyValue(prop);
+			if (value === null || value === undefined) continue;
+
+			// Resolve relation IDs to page titles
+			if (prop.type === 'relation' && Array.isArray(value) && value.length > 0) {
+				const titles = await Promise.all(
+					value.map((id: string) => this.resolvePageTitle(id))
+				);
+				value = titles;
+			}
+
+			// Generate unique YAML key
+			let yamlKey = this.sanitizeYamlKey(propertyName);
+			if (!yamlKey) continue;
+			if (usedKeys.has(yamlKey)) {
+				let suffix = 2;
+				while (usedKeys.has(`${yamlKey}_${suffix}`)) suffix++;
+				yamlKey = `${yamlKey}_${suffix}`;
+			}
+			usedKeys.add(yamlKey);
+
+			// Format value as YAML
+			if (Array.isArray(value)) {
+				if (value.length === 0) continue;
+				const arrayLines = value.map(v => `  - ${this.formatYamlValue(String(v))}`).join('\n');
+				entries.push({ key: yamlKey, value: `\n${arrayLines}` });
+			} else if (typeof value === 'boolean') {
+				entries.push({ key: yamlKey, value: String(value) });
+			} else if (typeof value === 'number') {
+				entries.push({ key: yamlKey, value: String(value) });
+			} else {
+				const strVal = String(value);
+				if (!strVal) continue;
+				const truncated = strVal.length > 500 ? strVal.slice(0, 500) + '...' : strVal;
+				entries.push({ key: yamlKey, value: this.formatYamlValue(truncated) });
+			}
+		}
+
+		// Add tags
+		if (tags.length > 0) {
+			const tagLines = tags.map(t => `  - ${this.formatYamlValue(t)}`).join('\n');
+			entries.push({ key: 'tags', value: `\n${tagLines}` });
+		}
+
+		if (entries.length === 0) return '';
+
+		const yamlLines = entries.map(e => `${e.key}: ${e.value}`).join('\n');
+		return `---\n${yamlLines}\n---\n\n`;
+	}
+
+	extractPropertyValue(prop: any): any {
+		switch (prop.type) {
+			case 'rich_text':
+				return prop.rich_text?.map((t: any) => t.plain_text).join('') || null;
+			case 'number':
+				return prop.number;
+			case 'select':
+				return prop.select?.name || null;
+			case 'multi_select':
+				return prop.multi_select?.map((o: any) => o.name) || [];
+			case 'date': {
+				if (!prop.date) return null;
+				if (prop.date.end) return `${prop.date.start} ~ ${prop.date.end}`;
+				return prop.date.start;
+			}
+			case 'checkbox':
+				return prop.checkbox;
+			case 'url':
+				return prop.url || null;
+			case 'email':
+				return prop.email || null;
+			case 'phone_number':
+				return prop.phone_number || null;
+			case 'people':
+				return prop.people?.map((p: any) => p.name || p.id) || [];
+			case 'files':
+				return prop.files?.map((f: any) =>
+					f.name || f.external?.url || f.file?.url || ''
+				).filter((v: string) => v) || [];
+			case 'relation':
+				return prop.relation?.map((r: any) => r.id) || [];
+			case 'formula': {
+				if (!prop.formula) return null;
+				switch (prop.formula.type) {
+					case 'string': return prop.formula.string;
+					case 'number': return prop.formula.number;
+					case 'boolean': return prop.formula.boolean;
+					case 'date': return prop.formula.date?.start || null;
+					default: return null;
+				}
+			}
+			case 'rollup': {
+				if (!prop.rollup) return null;
+				switch (prop.rollup.type) {
+					case 'number': return prop.rollup.number;
+					case 'date': return prop.rollup.date?.start || null;
+					case 'array': return null; // Too complex for simple YAML
+					default: return null;
+				}
+			}
+			case 'status':
+				return prop.status?.name || null;
+			case 'created_time':
+				return prop.created_time || null;
+			case 'last_edited_time':
+				return prop.last_edited_time || null;
+			case 'created_by':
+				return prop.created_by?.name || prop.created_by?.id || null;
+			case 'last_edited_by':
+				return prop.last_edited_by?.name || prop.last_edited_by?.id || null;
+			case 'unique_id': {
+				if (!prop.unique_id) return null;
+				const prefix = prop.unique_id.prefix || '';
+				const num = prop.unique_id.number;
+				return prefix ? `${prefix}-${num}` : String(num);
+			}
+			default:
+				return null;
+		}
+	}
+
+	sanitizeYamlKey(name: string): string {
+		return name
+			.toLowerCase()
+			.replace(/\s+/g, '_')
+			.replace(/[^a-z0-9_\u3000-\u9fff\u4e00-\u9faf\u3040-\u309f\u30a0-\u30ff]/g, '')
+			.replace(/^_+|_+$/g, '')
+			.replace(/_+/g, '_');
+	}
+
+	formatYamlValue(value: string): string {
+		if (!value) return '""';
+		if (/[:\#\'\"\[\]\{\}\n\r|>,]/.test(value) || value.startsWith(' ') || value.endsWith(' ') || value === 'true' || value === 'false' || value === 'null') {
+			return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+		}
+		return value;
 	}
 
 	async convertNotionBlock(block: any): Promise<NotionBlock> {
@@ -846,7 +1423,7 @@ export default class ObsidiantionPlugin extends Plugin {
 				// Check if the file still exists in the vault
 				const existingFile = this.app.vault.getAbstractFileByPath(existingImage.path);
 				if (existingFile) {
-					console.log(`Image already exists: ${existingImage.path}`);
+					console.log(`[${this.elapsed()}] Image already exists: ${existingImage.path}`);
 					return existingImage.path;
 				} else {
 					// File was deleted, remove from sync records
@@ -888,7 +1465,7 @@ export default class ObsidiantionPlugin extends Plugin {
 				};
 				await this.saveSettings();
 
-				console.log(`Downloaded image: ${fullPath}`);
+				console.log(`[${this.elapsed()}] Downloaded image: ${fullPath}`);
 				return fullPath;
 			}
 		} catch (error) {
@@ -940,10 +1517,10 @@ export default class ObsidiantionPlugin extends Plugin {
 		const rootPath = this.settings.rootFolderPath.trim();
 		if (rootPath) {
 			const fullPath = `${rootPath}/${relativePath}`;
-			console.log(`BuildFullPath: root="${rootPath}", relative="${relativePath}", full="${fullPath}"`);
+			// console.log(`BuildFullPath: root="${rootPath}", relative="${relativePath}", full="${fullPath}"`);
 			return fullPath;
 		}
-		console.log(`BuildFullPath: no root, using relative="${relativePath}"`);
+		// console.log(`BuildFullPath: no root, using relative="${relativePath}"`);
 		return relativePath;
 	}
 
