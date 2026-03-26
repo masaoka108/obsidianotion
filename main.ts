@@ -8,6 +8,7 @@ interface NotionSyncSettings {
 	rootFolderPath: string; // Root folder for all synced content (empty = vault root)
 	imageFolderPath: string; // Path for storing images (empty = root)
 	filteredPageIds: string[]; // List of Notion page IDs to exclude from sync
+	syncPeriodDays: number; // Period (days) for incremental sync
 	syncedPages: Record<string, { path: string; lastModified: string; notionId: string }>;
 	syncedImages: Record<string, { path: string; notionUrl: string; hash: string }>; // Track synced images
 }
@@ -20,6 +21,7 @@ const DEFAULT_SETTINGS: NotionSyncSettings = {
 	rootFolderPath: '',
 	imageFolderPath: 'attachments',
 	filteredPageIds: [],
+	syncPeriodDays: 7,
 	syncedPages: {},
 	syncedImages: {}
 }
@@ -59,7 +61,7 @@ export default class ObsidiantionPlugin extends Plugin {
 				new Notice('Please configure Notion secret key in settings first!');
 				return;
 			}
-			await this.syncAllPages();
+			await this.syncAllPages('incremental');
 		});
 		ribbonIconEl.addClass('obsidiantion-ribbon-class');
 
@@ -76,7 +78,7 @@ export default class ObsidiantionPlugin extends Plugin {
 					new Notice('Please configure Notion secret key in settings first!');
 					return;
 				}
-				await this.syncAllPages();
+				await this.syncAllPages('incremental');
 			}
 		});
 
@@ -106,7 +108,7 @@ export default class ObsidiantionPlugin extends Plugin {
 	startAutoSync() {
 		if (this.settings.syncInterval > 0 && this.settings.notionSecret) {
 			this.syncIntervalId = window.setInterval(async () => {
-				await this.syncAllPages();
+				await this.syncAllPages('incremental');
 			}, this.settings.syncInterval * 60 * 1000);
 		}
 	}
@@ -122,17 +124,23 @@ export default class ObsidiantionPlugin extends Plugin {
 		const url = `https://api.notion.com/v1/${endpoint}`;
 
 		try {
-			const response = await requestUrl({
-				url: url,
-				method: method,
-				headers: {
-					'Authorization': `Bearer ${this.settings.notionSecret}`,
-					'Content-Type': 'application/json',
-					'Notion-Version': '2022-06-28'
-				},
-				body: body ? JSON.stringify(body) : undefined,
-				throw: false
-			});
+			const timeoutMs = 30000;
+			const response = await Promise.race([
+				requestUrl({
+					url: url,
+					method: method,
+					headers: {
+						'Authorization': `Bearer ${this.settings.notionSecret}`,
+						'Content-Type': 'application/json',
+						'Notion-Version': '2022-06-28'
+					},
+					body: body ? JSON.stringify(body) : undefined,
+					throw: false
+				}),
+				new Promise<never>((_, reject) =>
+					setTimeout(() => reject(new Error(`Notion API timeout after ${timeoutMs / 1000}s: ${method} ${endpoint}`)), timeoutMs)
+				)
+			]);
 
 			// Rate limit handling with retry
 			if (response.status === 429) {
@@ -164,6 +172,7 @@ export default class ObsidiantionPlugin extends Plugin {
 	}
 
 	syncStartTime: number = 0;
+	syncCutoffTime: number = 0; // 0 = no cutoff (initial sync)
 
 	elapsed(): string {
 		const ms = Date.now() - this.syncStartTime;
@@ -173,7 +182,7 @@ export default class ObsidiantionPlugin extends Plugin {
 		return min > 0 ? `${min}m${s}s` : `${s}s`;
 	}
 
-	async syncAllPages() {
+	async syncAllPages(mode: 'initial' | 'incremental' = 'incremental') {
 		if (!this.settings.notionSecret) {
 			new Notice('Notion client not configured');
 			return;
@@ -184,13 +193,29 @@ export default class ObsidiantionPlugin extends Plugin {
 			console.log('Current plugin settings:', {
 				rootFolderPath: this.settings.rootFolderPath,
 				imageFolderPath: this.settings.imageFolderPath,
-				autoDeleteMissingPages: this.settings.autoDeleteMissingPages
+				autoDeleteMissingPages: this.settings.autoDeleteMissingPages,
+				syncMode: mode,
+				syncPeriodDays: this.settings.syncPeriodDays
 			});
 
-			new Notice('Starting Notion sync...');
+			if (mode === 'initial') {
+				new Notice('Starting full Notion sync...');
+			} else {
+				new Notice(`Starting incremental sync (last ${this.settings.syncPeriodDays} days)...`);
+			}
 
 			// Get all pages from Notion workspace via search API
-			const pages = await this.getAllNotionPages();
+			let pages = await this.getAllNotionPages();
+
+			// Set cutoff for incremental sync
+			if (mode === 'incremental') {
+				this.syncCutoffTime = Date.now() - this.settings.syncPeriodDays * 24 * 60 * 60 * 1000;
+				const allCount = pages.length;
+				pages = pages.filter(p => Date.parse(p.lastModified) >= this.syncCutoffTime);
+				console.log(`[${this.elapsed()}] Incremental sync: ${pages.length}/${allCount} pages updated within ${this.settings.syncPeriodDays} days`);
+			} else {
+				this.syncCutoffTime = 0;
+			}
 
 			// Build parent→children map from search results (no additional API calls)
 			const childrenMap = new Map<string, NotionPage[]>();
@@ -204,8 +229,8 @@ export default class ObsidiantionPlugin extends Plugin {
 			}
 			console.log(`[${this.elapsed()}] Built children map: ${childrenMap.size} parents with children`);
 
-			// Check for deleted pages and remove them (if enabled)
-			if (this.settings.autoDeleteMissingPages) {
+			// Check for deleted pages and remove them (only in initial sync mode)
+			if (mode === 'initial' && this.settings.autoDeleteMissingPages) {
 				await this.removeDeletedPages(pages);
 			}
 
@@ -225,6 +250,7 @@ export default class ObsidiantionPlugin extends Plugin {
 			await this.saveSettings();
 
 			const syncedCount = Object.keys(this.settings.syncedPages).length;
+			console.log(`[${this.elapsed()}] Sync completed (${mode}): ${syncedCount} pages synced`);
 			new Notice(`Sync completed! ${syncedCount} pages synced.`);
 		} catch (error) {
 			console.error('Sync failed:', error);
@@ -957,6 +983,11 @@ export default class ObsidiantionPlugin extends Plugin {
 	}
 
 	async syncPageToFile(page: NotionPage, filePath: string, context: PageContext = {}) {
+		// Skip pages outside the sync period (incremental mode)
+		if (this.syncCutoffTime > 0 && Date.parse(page.lastModified) < this.syncCutoffTime) {
+			return;
+		}
+
 		// Check if file already exists and if it needs updating
 		const existingFile = this.app.vault.getAbstractFileByPath(filePath);
 		const syncRecord = this.settings.syncedPages[page.id];
@@ -998,9 +1029,9 @@ export default class ObsidiantionPlugin extends Plugin {
 
 	async getPageContent(page: NotionPage, context: PageContext = {}): Promise<string> {
 		const blocks = await this.getPageBlocks(page.id);
-		const properties = await this.getPageProperties(page.id);
+		const pageData = await this.getPageProperties(page.id);
 
-		const frontmatter = await this.convertPropertiesToFrontmatter(properties, page.id, context);
+		const frontmatter = await this.convertPropertiesToFrontmatter(pageData.properties, page.id, context, pageData.created_time, pageData.last_edited_time);
 
 		let content = frontmatter;
 		content += `# ${page.title}\n\n`;
@@ -1032,13 +1063,17 @@ export default class ObsidiantionPlugin extends Plugin {
 		return blocks;
 	}
 
-	async getPageProperties(pageId: string): Promise<any> {
+	async getPageProperties(pageId: string): Promise<{ properties: any; created_time?: string; last_edited_time?: string }> {
 		try {
 			const response = await this.makeNotionRequest(`pages/${pageId}`);
-			return response.properties || {};
+			return {
+				properties: response.properties || {},
+				created_time: response.created_time,
+				last_edited_time: response.last_edited_time
+			};
 		} catch (error) {
 			console.error(`Failed to get properties for page ${pageId}:`, error);
-			return {};
+			return { properties: {} };
 		}
 	}
 
@@ -1084,12 +1119,18 @@ export default class ObsidiantionPlugin extends Plugin {
 			.replace(/_+/g, '_'); // Replace multiple underscores with single underscore
 	}
 
-	async convertPropertiesToFrontmatter(properties: any, pageId: string, context: PageContext): Promise<string> {
+	async convertPropertiesToFrontmatter(properties: any, pageId: string, context: PageContext, createdTime?: string, lastEditedTime?: string): Promise<string> {
 		const entries: Array<{ key: string; value: string }> = [];
 		const usedKeys = new Set<string>();
 
 		// Add metadata
 		entries.push({ key: 'notion_id', value: this.formatYamlValue(pageId) });
+		if (createdTime) {
+			entries.push({ key: 'created_at', value: this.formatYamlValue(createdTime) });
+		}
+		if (lastEditedTime) {
+			entries.push({ key: 'updated_at', value: this.formatYamlValue(lastEditedTime) });
+		}
 		if (context.parentName) {
 			entries.push({ key: 'parent_name', value: this.formatYamlValue(context.parentName) });
 		}
@@ -1104,7 +1145,7 @@ export default class ObsidiantionPlugin extends Plugin {
 		}
 		entries.push({ key: 'synced_at', value: this.formatYamlValue(new Date().toISOString()) });
 
-		for (const key of ['notion_id', 'parent_name', 'parent_type', 'hierarchy', 'breadcrumb', 'synced_at']) {
+		for (const key of ['notion_id', 'created_at', 'updated_at', 'parent_name', 'parent_type', 'hierarchy', 'breadcrumb', 'synced_at']) {
 			usedKeys.add(key);
 		}
 
@@ -1672,8 +1713,22 @@ class NotionSyncSettingTab extends PluginSettingTab {
 				}));
 
 		new Setting(containerEl)
+			.setName('Sync Period (days)')
+			.setDesc('Period for incremental sync - only pages updated within this number of days will be synced')
+			.addText(text => text
+				.setPlaceholder('7')
+				.setValue(String(this.plugin.settings.syncPeriodDays))
+				.onChange(async (value) => {
+					const num = parseInt(value, 10);
+					if (!isNaN(num) && num > 0) {
+						this.plugin.settings.syncPeriodDays = num;
+						await this.plugin.saveSettings();
+					}
+				}));
+
+		new Setting(containerEl)
 			.setName('Manual Sync')
-			.setDesc('Manually sync all Notion pages')
+			.setDesc('Sync pages updated within the configured period')
 			.addButton(button => button
 				.setButtonText('Sync Now')
 				.setCta()
@@ -1682,7 +1737,20 @@ class NotionSyncSettingTab extends PluginSettingTab {
 						new Notice('Please configure Notion secret key first!');
 						return;
 					}
-					await this.plugin.syncAllPages();
+					await this.plugin.syncAllPages('incremental');
+				}));
+
+		new Setting(containerEl)
+			.setName('Manual Initial Sync')
+			.setDesc('Full sync - check all Notion pages (slow)')
+			.addButton(button => button
+				.setButtonText('Initial Sync')
+				.onClick(async () => {
+					if (!this.plugin.settings.notionSecret) {
+						new Notice('Please configure Notion secret key first!');
+						return;
+					}
+					await this.plugin.syncAllPages('initial');
 				}));
 
 		// Show sync status
