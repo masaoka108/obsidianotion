@@ -1328,14 +1328,96 @@ export default class ObsidiantionPlugin extends Plugin {
 				const code = this.extractRichText(block.code.rich_text);
 				notionBlock.content = `\`\`\`${language}\n${code}\n\`\`\``;
 				break;
+			case 'to_do':
+				const checked = block.to_do.checked ? 'x' : ' ';
+				notionBlock.content = `- [${checked}] ${this.extractRichText(block.to_do.rich_text)}`;
+				break;
+			case 'toggle':
+				notionBlock.content = `- ${this.extractRichText(block.toggle.rich_text)}`;
+				break;
 			case 'quote':
 				notionBlock.content = `> ${this.extractRichText(block.quote.rich_text)}`;
+				break;
+			case 'callout':
+				const calloutIcon = block.callout.icon?.emoji || '💡';
+				notionBlock.content = `> ${calloutIcon} ${this.extractRichText(block.callout.rich_text)}`;
+				break;
+			case 'divider':
+				notionBlock.content = '---';
+				break;
+			case 'table_of_contents':
+				notionBlock.content = '<!-- Table of Contents -->';
+				break;
+			case 'breadcrumb':
+				notionBlock.content = '';
+				break;
+			case 'column_list':
+				// Children (columns) are handled by has_children logic
+				notionBlock.content = '';
+				break;
+			case 'column':
+				// Children are handled by has_children logic
+				notionBlock.content = '';
 				break;
 			case 'image':
 				notionBlock.content = await this.handleImageBlock(block);
 				break;
 			case 'file':
 				notionBlock.content = await this.handleFileBlock(block);
+				break;
+			case 'video': {
+				const videoUrl = block.video.type === 'external' ? block.video.external.url : block.video.file.url;
+				notionBlock.content = `[Video](${videoUrl})`;
+				break;
+			}
+			case 'pdf': {
+				const pdfUrl = block.pdf.type === 'external' ? block.pdf.external.url : block.pdf.file.url;
+				notionBlock.content = `[PDF](${pdfUrl})`;
+				break;
+			}
+			case 'bookmark':
+				notionBlock.content = `[Bookmark](${block.bookmark.url})`;
+				break;
+			case 'embed':
+				notionBlock.content = `[Embed](${block.embed.url})`;
+				break;
+			case 'link_preview':
+				notionBlock.content = `[Link](${block.link_preview.url})`;
+				break;
+			case 'equation':
+				notionBlock.content = `$$${block.equation.expression}$$`;
+				break;
+			case 'table':
+				// Table rows are child blocks, handled by has_children
+				notionBlock.content = '';
+				break;
+			case 'table_row': {
+				const cells = block.table_row.cells.map((cell: any[]) =>
+					cell.map((t: any) => t.plain_text).join('')
+				);
+				notionBlock.content = `| ${cells.join(' | ')} |`;
+				break;
+			}
+			case 'synced_block':
+				// Children are handled by has_children logic
+				notionBlock.content = '';
+				break;
+			case 'child_page':
+				notionBlock.content = `**${block.child_page.title}**`;
+				break;
+			case 'child_database':
+				notionBlock.content = `**${block.child_database.title}**`;
+				break;
+			case 'link_to_page':
+				notionBlock.content = `<!-- Link to page: ${block.link_to_page?.page_id || block.link_to_page?.database_id || ''} -->`;
+				break;
+			case 'audio': {
+				const audioUrl = block.audio.type === 'external' ? block.audio.external.url : block.audio.file.url;
+				notionBlock.content = `[Audio](${audioUrl})`;
+				break;
+			}
+			case 'template':
+				notionBlock.content = this.extractRichText(block.template.rich_text);
 				break;
 			default:
 				notionBlock.content = `<!-- Unsupported block type: ${block.type} -->`;
