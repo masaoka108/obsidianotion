@@ -552,8 +552,12 @@ export default class ObsidiantionPlugin extends Plugin {
 	}
 
 	async calculatePagePath(page: NotionPage, allPages: NotionPage[]): Promise<string> {
+		const pageName = this.sanitizeFileName(page.title);
+
 		if (!page.parent) {
-			return '';
+			// Root (workspace-level) page: place inside _root_pages/ so the
+			// vault root never accumulates loose .md files.
+			return this.buildFullPath(`_root_pages/${pageName}.md`);
 		}
 
 		const pathParts: string[] = [];
@@ -578,7 +582,6 @@ export default class ObsidiantionPlugin extends Plugin {
 
 		// Check if this page has children (determines if it's a folder+file or just a file)
 		const hasChildren = allPages.some(p => p.parent === page.id);
-		const pageName = this.sanitizeFileName(page.title);
 
 		if (hasChildren) {
 			// Page with children → folder/pageName/pageName.md
@@ -678,9 +681,11 @@ export default class ObsidiantionPlugin extends Plugin {
 		for (const rootPage of rootPages) {
 			const folderName = this.sanitizeFileName(rootPage.title);
 
-			// Sync root page itself as a Markdown file
+			// Sync root page itself as a Markdown file inside _root_pages/
+			// to keep the vault root free of stray .md files.
 			if (rootPage.type === 'page') {
-				const rootFilePath = this.buildFullPath(`${folderName}.md`);
+				await this.ensureFolder(this.buildFullPath('_root_pages'));
+				const rootFilePath = this.buildFullPath(`_root_pages/${folderName}.md`);
 				const context: PageContext = {
 					parentName: undefined,
 					parentType: 'page',
